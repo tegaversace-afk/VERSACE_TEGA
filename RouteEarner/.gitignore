@@ -1,0 +1,4 @@
+.env.local
+.neon
+.agents/
+skills-lock.json
