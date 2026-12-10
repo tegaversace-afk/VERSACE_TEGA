@@ -18,3 +18,21 @@ git-practice/
 
 # Local RouteEarner backup
 /RouteEarner_backup/
+
+# Node dependencies
+node_modules/
+
+# Environment files and secrets
+.env*
+!.env.example
+
+# Build output
+dist/
+
+# Local databases
+*.db
+*.sqlite
+*.sqlite3
+
+# Test cache
+.pytest_cache/
