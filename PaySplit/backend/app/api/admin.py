@@ -9,7 +9,14 @@ from app.database import get_db
 from app.models import User, KYCRecord
 from app.api.auth import get_admin_user
 from pydantic import BaseModel, Field
-from app.models import SalaryAccount, SalaryPayment
+from app.models import (
+    SalaryAccount,
+    SalaryPayment,
+    Transaction,
+    LedgerAccount,
+    LedgerEntry,
+    SplitExecution,
+)
 from app.services.payment_processor import process_confirmed_salary_payment
 from sqlalchemy.exc import IntegrityError
 
@@ -232,4 +239,141 @@ def provision_test_salary_account(
         "status": account.status,
         "simulation_only": True,
         "created_by_admin": admin.id,
+    }
+
+class SimulatedTransferStatusRequest(BaseModel):
+    status: Literal["successful", "failed"]
+
+
+@router.put("/transactions/{transaction_id}/simulate-status")
+def simulate_transfer_status(
+    transaction_id: int,
+    data: SimulatedTransferStatusRequest,
+    admin: User = Depends(get_admin_user),
+    db: Session = Depends(get_db),
+):
+    transaction = db.query(Transaction).filter(
+        Transaction.id == transaction_id,
+    ).with_for_update().first()
+
+    if not transaction:
+        raise HTTPException(
+            status_code=404,
+            detail="Transaction not found",
+        )
+
+    if transaction.transaction_type != "salary_allocation":
+        raise HTTPException(
+            status_code=400,
+            detail="This is not a salary allocation transaction",
+        )
+
+    if transaction.destination_type != "beneficiary":
+        raise HTTPException(
+            status_code=400,
+            detail="Only beneficiary transfers are supported",
+        )
+
+    if transaction.status != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Transaction is already {transaction.status}",
+        )
+
+    beneficiary_account = db.query(LedgerAccount).filter(
+        LedgerAccount.user_id == transaction.user_id,
+        LedgerAccount.name == f"beneficiary_{transaction.destination_id}",
+        LedgerAccount.account_type == "beneficiary_payable",
+    ).first()
+
+    unallocated_account = db.query(LedgerAccount).filter(
+        LedgerAccount.user_id == transaction.user_id,
+        LedgerAccount.name == "unallocated_salary",
+        LedgerAccount.account_type == "liability",
+    ).first()
+
+    if not beneficiary_account or not unallocated_account:
+        raise HTTPException(
+            status_code=400,
+            detail="Required ledger accounts were not found",
+        )
+
+    settlement = Transaction(
+        user_id=transaction.user_id,
+        execution_id=transaction.execution_id,
+        transaction_type="transfer_settlement",
+        destination_type="beneficiary",
+        destination_id=transaction.destination_id,
+        amount_kobo=transaction.amount_kobo,
+        reference=f"settlement-{transaction.id}",
+        status="confirmed",
+        description="Simulated beneficiary transfer settlement",
+    )
+
+    db.add(settlement)
+    db.flush()
+
+    if data.status == "successful":
+        debit_account = beneficiary_account
+        credit_account = db.query(LedgerAccount).filter(
+            LedgerAccount.user_id == transaction.user_id,
+            LedgerAccount.name == "simulated_salary_collection",
+            LedgerAccount.account_type == "asset",
+        ).first()
+
+        if not credit_account:
+            raise HTTPException(
+                status_code=400,
+                detail="Collection ledger account not found",
+            )
+
+    else:
+        debit_account = beneficiary_account
+        credit_account = unallocated_account
+
+        execution = db.query(SplitExecution).filter(
+        SplitExecution.id == transaction.execution_id,
+        SplitExecution.user_id == transaction.user_id,
+        ).with_for_update().first()
+
+        if not execution:
+            raise HTTPException(
+            status_code=404,
+            detail="Split execution not found",
+            )
+
+        execution.allocated_amount_kobo -= transaction.amount_kobo
+        execution.remaining_amount_kobo += transaction.amount_kobo
+
+    db.add_all([
+        LedgerEntry(
+            transaction_id=settlement.id,
+            ledger_account_id=debit_account.id,
+            debit_kobo=transaction.amount_kobo,
+            credit_kobo=0,
+        ),
+        LedgerEntry(
+            transaction_id=settlement.id,
+            ledger_account_id=credit_account.id,
+            debit_kobo=0,
+            credit_kobo=transaction.amount_kobo,
+        ),
+    ])
+
+    transaction.status = data.status
+
+    try:
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+
+    return {
+        "message": "Simulated transfer status updated",
+        "transaction_id": transaction.id,
+        "new_status": transaction.status,
+        "settlement_transaction_id": settlement.id,
+        "amount_kobo": transaction.amount_kobo,
+        "simulation_only": True,
+        "updated_by_admin": admin.id,
     }

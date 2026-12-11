@@ -14,5 +14,6 @@ class WalletResponse(BaseModel):
     category: str
     target_amount_kobo: int | None
     description: str | None
+    current_balance_kobo: int = 0
 
     model_config = ConfigDict(from_attributes=True)
